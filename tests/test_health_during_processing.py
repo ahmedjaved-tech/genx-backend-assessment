@@ -57,4 +57,11 @@ async def test_health_stays_fast_while_background_work_runs(running_services):
     assert stats["unique_events"] == unique_count
     assert stats["total_accepted"] == unique_count
     assert len(latencies_ms) >= 20, f"only {len(latencies_ms)} probes ran; test did not exercise the processing window"
-    assert max(latencies_ms) < 50.0, f"max /health {max(latencies_ms):.1f}ms over {len(latencies_ms)} probes"
+    # ~100+ probes over the whole processing window. On a busy dev laptop we observed rare
+    # single-probe stalls (~150ms, ~1 in 5 runs) that also appeared in configurations without
+    # any CPU pool load, so we assert on p95 plus a loose ceiling for the max. Before the fix,
+    # /health stalled for ~2.4s, so either check still catches event-loop blocking.
+    ordered = sorted(latencies_ms)
+    p95 = ordered[int(len(ordered) * 0.95) - 1]
+    assert p95 < 50.0, f"p95 /health {p95:.1f}ms over {len(ordered)} probes"
+    assert ordered[-1] < 250.0, f"max /health {ordered[-1]:.1f}ms over {len(ordered)} probes"
