@@ -7,18 +7,31 @@ PII_PATTERNS = [
     re.compile(r"\b(?:\d[ -]*?){13,16}\b"),
 ]
 
+DEFAULT_ITERATIONS = 120_000
 
-def scrub_and_fingerprint(raw_text: str, blob_iterations: int = 120_000) -> tuple[str, str]:
-    """
-    Redacts common PII patterns and computes a deterministic cryptographic fingerprint.
-    CPU-bound (~40-60ms per invocation depending on host CPU).
-    """
+
+def scrub(raw_text: str) -> str:
+    """Redact common PII patterns. Cheap (microseconds), safe to run in the request path."""
     cleaned = raw_text
     for pattern in PII_PATTERNS:
         cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
 
-    digest = cleaned.encode("utf-8")
+
+def fingerprint(cleaned_text: str, blob_iterations: int = DEFAULT_ITERATIONS) -> str:
+    """
+    Deterministic cryptographic fingerprint of already-scrubbed text.
+    CPU-bound (~40-60ms per invocation) and holds the GIL (hashlib only releases it
+    for inputs > 2 KB), so it must run in a separate process, never on the event loop.
+    Top-level function so it can be pickled for ProcessPoolExecutor.
+    """
+    digest = cleaned_text.encode("utf-8")
     for _ in range(blob_iterations):
         digest = hashlib.sha256(digest).digest()
+    return digest.hex()
 
-    return cleaned, digest.hex()
+
+def scrub_and_fingerprint(raw_text: str, blob_iterations: int = DEFAULT_ITERATIONS) -> tuple[str, str]:
+    """Original combined API, kept for compatibility. Same output as before."""
+    cleaned = scrub(raw_text)
+    return cleaned, fingerprint(cleaned, blob_iterations)
