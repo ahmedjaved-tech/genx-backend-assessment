@@ -29,6 +29,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.AsyncBase
         cfg = settings or Settings.from_env()
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per request is noise; we log outcomes ourselves
+        logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per request is noise; we log outcomes ourselves
 
         db = Database(cfg.db_path)
         await db.connect()
@@ -83,7 +84,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.AsyncBase
         created, row = await db.insert_event(key, payload.event_id, payload.tenant_id, cleaned_text)
 
         if created:
-            request.app.state.service.enqueue(key)
+            request.app.state.service.enqueue(row)
             return {"status": "accepted", "idempotency_key": key}
 
         # Duplicate delivery (sender retry). Safe to acknowledge again; do no new work.

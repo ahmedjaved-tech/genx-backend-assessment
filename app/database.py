@@ -75,19 +75,26 @@ class Database:
     async def insert_event(
         self, idempotency_key: str, event_id: str, tenant_id: str, cleaned_text: str
     ) -> tuple[bool, EventRow]:
-        """Insert if the key is new. Returns (created, row). Atomic under concurrency."""
+        """Insert if the key is new. Returns (created, row). Atomic under concurrency.
+
+        RETURNING gives back the row only when this call inserted it, so the common
+        (new event) path is a single round trip; duplicates need one extra SELECT.
+        """
         async with self.conn.execute(
-            """
+            f"""
             INSERT INTO events (idempotency_key, event_id, tenant_id, cleaned_text)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(idempotency_key) DO NOTHING
+            RETURNING {_COLUMNS}
             """,
             (idempotency_key, event_id, tenant_id, cleaned_text),
         ) as cur:
-            created = cur.rowcount == 1
-        row = await self.get_event(idempotency_key)
-        assert row is not None  # it either was just inserted or already existed
-        return created, row
+            inserted = await cur.fetchone()
+        if inserted is not None:
+            return True, EventRow(*inserted)
+        existing = await self.get_event(idempotency_key)
+        assert existing is not None  # conflict means the row exists
+        return False, existing
 
     async def get_event(self, idempotency_key: str) -> EventRow | None:
         async with self.conn.execute(
@@ -96,12 +103,12 @@ class Database:
             r = await cur.fetchone()
         return EventRow(*r) if r else None
 
-    async def pending_keys(self) -> list[str]:
-        """Keys accepted but not yet delivered -- used to recover work after a restart."""
+    async def pending_events(self) -> list[EventRow]:
+        """Rows accepted but not yet delivered -- used to recover work after a restart."""
         async with self.conn.execute(
-            "SELECT idempotency_key FROM events WHERE status = 'pending' ORDER BY id"
+            f"SELECT {_COLUMNS} FROM events WHERE status = 'pending' ORDER BY id"
         ) as cur:
-            return [r[0] for r in await cur.fetchall()]
+            return [EventRow(*r) for r in await cur.fetchall()]
 
     async def set_fingerprint(self, idempotency_key: str, fingerprint: str) -> None:
         await self.conn.execute(

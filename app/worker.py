@@ -6,9 +6,11 @@ Flow per event:
     worker: load row -> fingerprint in process pool -> save -> deliver with retry
             -> mark delivered (or failed after permanent error / attempts exhausted)
 
-The asyncio.Queue only holds idempotency keys; the SQLite row is the source of truth.
-So if the process dies, nothing acknowledged is lost: on startup every row still
-'pending' is put back on the queue.
+The asyncio.Queue is only a fast in-memory hand-off of rows that are already committed
+to SQLite; the database is the source of truth. So if the process dies, nothing
+acknowledged is lost: on startup every row still 'pending' is put back on the queue.
+Each row is enqueued exactly once per process (by the request that inserted it, or by
+startup recovery, which runs before requests are served).
 
 A fixed number of worker tasks consume the queue, which also bounds how many
 downstream requests are in flight at once (= delivery_workers).
@@ -21,7 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 import httpx
 
 from app.config import Settings
-from app.database import Database
+from app.database import Database, EventRow
 from app.downstream import DeliveryError, deliver_with_retry
 from app.processor import fingerprint
 
@@ -34,20 +36,20 @@ class DeliveryService:
         self.settings = settings
         self.http = http_client
         self.cpu_pool = cpu_pool
-        self.queue: asyncio.Queue[str] = asyncio.Queue()
+        self.queue: asyncio.Queue[EventRow] = asyncio.Queue()
         self._workers: list[asyncio.Task] = []
 
     async def start(self) -> None:
         for i in range(self.settings.delivery_workers):
             self._workers.append(asyncio.create_task(self._run(i), name=f"delivery-worker-{i}"))
-        recovered = await self.db.pending_keys()
-        for key in recovered:
-            self.enqueue(key)
+        recovered = await self.db.pending_events()
+        for row in recovered:
+            self.enqueue(row)
         if recovered:
             logger.info("recovered %d pending event(s) from a previous run", len(recovered))
 
-    def enqueue(self, idempotency_key: str) -> None:
-        self.queue.put_nowait(idempotency_key)
+    def enqueue(self, row: EventRow) -> None:
+        self.queue.put_nowait(row)
 
     async def stop(self) -> None:
         """Let queued work drain for up to shutdown_grace seconds, then cancel.
@@ -63,21 +65,21 @@ class DeliveryService:
 
     async def _run(self, worker_id: int) -> None:
         while True:
-            key = await self.queue.get()
+            row = await self.queue.get()
             try:
-                await self.process(key)
+                await self.process(row)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 # Unexpected bug / DB error: log it, leave the row pending so a restart retries it.
-                logger.exception("worker %d: unexpected error processing key=%s", worker_id, key)
+                logger.exception("worker %d: unexpected error processing key=%s", worker_id, row.idempotency_key)
             finally:
                 self.queue.task_done()
 
-    async def process(self, key: str) -> None:
-        row = await self.db.get_event(key)
-        if row is None or row.status != "pending":
-            return  # already handled (or unknown) -- never deliver twice
+    async def process(self, row: EventRow) -> None:
+        key = row.idempotency_key
+        if row.status != "pending":
+            return  # already handled -- never deliver twice
 
         fp = row.fingerprint
         if fp is None:
