@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import logging
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.database import Database
-from app.processor import fingerprint, scrub
+from app.processor import fingerprint, lower_priority, scrub
 from app.worker import DeliveryService
 
 logger = logging.getLogger("app")
@@ -34,7 +35,9 @@ def create_app(settings: Settings | None = None, http_transport: httpx.AsyncBase
         db = Database(cfg.db_path)
         await db.connect()
 
-        cpu_pool = ProcessPoolExecutor(max_workers=cfg.cpu_workers)
+        cpu_pool = ProcessPoolExecutor(
+            max_workers=cfg.cpu_workers, initializer=lower_priority, initargs=(cfg.cpu_niceness,)
+        )
         # Warm the pool now: spawning worker processes is slow (~100s of ms) and
         # must not happen during the first burst of traffic.
         loop = asyncio.get_running_loop()
@@ -50,6 +53,12 @@ def create_app(settings: Settings | None = None, http_transport: httpx.AsyncBase
 
         app.state.db = db
         app.state.service = service
+
+        # Move everything allocated during startup (FastAPI, pydantic, httpx internals...)
+        # out of the garbage collector's view. Otherwise a full GC pass during a traffic
+        # burst walks all of it and can pause the event loop for tens of milliseconds.
+        gc.collect()
+        gc.freeze()
         logger.info("started: cpu_workers=%d delivery_workers=%d db=%s", cfg.cpu_workers, cfg.delivery_workers, cfg.db_path)
         try:
             yield

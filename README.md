@@ -55,7 +55,7 @@ curl -s localhost:8000/webhooks/demo-1
 curl -s localhost:9001/stats
 ```
 
-Configuration (env vars, all optional): `WEBHOOK_DB_PATH` (default `webhooks.db`), `DOWNSTREAM_URL`, `DELIVERY_WORKERS` (10), `CPU_WORKERS` (cores−1, max 4), `DOWNSTREAM_TIMEOUT` (10 s), `DELIVERY_MAX_ATTEMPTS` (10), `BACKOFF_BASE` (0.2 s), `BACKOFF_MAX` (30 s), `SHUTDOWN_GRACE` (3 s). See `app/config.py`.
+Configuration (env vars, all optional): `WEBHOOK_DB_PATH` (default `webhooks.db`), `DOWNSTREAM_URL`, `DELIVERY_WORKERS` (10), `CPU_WORKERS` (cores−1, max 4), `CPU_NICENESS` (10), `DOWNSTREAM_TIMEOUT` (10 s), `DELIVERY_MAX_ATTEMPTS` (10), `BACKOFF_BASE` (0.2 s), `BACKOFF_MAX` (30 s), `SHUTDOWN_GRACE` (3 s). See `app/config.py`.
 
 If you have a `webhooks.db` from the original code, delete it: the schema changed.
 

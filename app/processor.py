@@ -1,4 +1,5 @@
 import hashlib
+import os
 import re
 
 PII_PATTERNS = [
@@ -29,6 +30,13 @@ def fingerprint(cleaned_text: str, blob_iterations: int = DEFAULT_ITERATIONS) ->
     for _ in range(blob_iterations):
         digest = hashlib.sha256(digest).digest()
     return digest.hex()
+
+
+def lower_priority(niceness: int) -> None:
+    """ProcessPoolExecutor initializer: run CPU-bound workers at lower OS priority so the
+    latency-sensitive event loop (and anything else on the box) wins when cores are busy."""
+    if niceness > 0:
+        os.nice(niceness)
 
 
 def scrub_and_fingerprint(raw_text: str, blob_iterations: int = DEFAULT_ITERATIONS) -> tuple[str, str]:

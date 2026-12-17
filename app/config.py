@@ -17,6 +17,7 @@ class Settings:
     # Concurrency
     delivery_workers: int = 10  # also the max number of in-flight downstream requests
     cpu_workers: int = field(default_factory=_default_cpu_workers)
+    cpu_niceness: int = 10  # CPU pool runs at lower OS priority than the event loop
 
     # Downstream HTTP
     request_timeout: float = 10.0  # total per attempt; must be well above downstream latency
@@ -38,6 +39,7 @@ class Settings:
         s.downstream_url = env.get("DOWNSTREAM_URL", s.downstream_url)
         s.delivery_workers = int(env.get("DELIVERY_WORKERS", s.delivery_workers))
         s.cpu_workers = int(env.get("CPU_WORKERS", s.cpu_workers))
+        s.cpu_niceness = int(env.get("CPU_NICENESS", s.cpu_niceness))
         s.request_timeout = float(env.get("DOWNSTREAM_TIMEOUT", s.request_timeout))
         s.max_attempts = int(env.get("DELIVERY_MAX_ATTEMPTS", s.max_attempts))
         s.backoff_base = float(env.get("BACKOFF_BASE", s.backoff_base))
