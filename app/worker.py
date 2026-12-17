@@ -1,19 +1,9 @@
 """
-Background processing: fingerprint (CPU, in a process pool) -> deliver (I/O, with retries).
+Background workers: fingerprint the event, send it downstream, update the row.
 
-Flow per event:
-    request handler -> DB row (status=pending) -> queue.put(key) -> 202
-    worker: load row -> fingerprint in process pool -> save -> deliver with retry
-            -> mark delivered (or failed after permanent error / attempts exhausted)
-
-The asyncio.Queue is only a fast in-memory hand-off of rows that are already committed
-to SQLite; the database is the source of truth. So if the process dies, nothing
-acknowledged is lost: on startup every row still 'pending' is put back on the queue.
-Each row is enqueued exactly once per process (by the request that inserted it, or by
-startup recovery, which runs before requests are served).
-
-A fixed number of worker tasks consume the queue, which also bounds how many
-downstream requests are in flight at once (= delivery_workers).
+The queue is just a hand-off. Rows are already saved as 'pending' before the 202,
+so if the process dies we re-queue them on the next start.
+The number of workers is also the limit on concurrent downstream calls.
 """
 
 import asyncio

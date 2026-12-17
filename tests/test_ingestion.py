@@ -1,9 +1,8 @@
 """
-Focused, in-process tests for idempotency, retries, failure handling and recovery.
+In-process tests for duplicates, retries, failures and crash recovery.
 
-The app runs in-process (ASGITransport + its real lifespan, real SQLite file, real
-process pool). Only the downstream is faked, with httpx.MockTransport, so each test
-controls exactly what the downstream returns.
+The app runs for real (lifespan, SQLite file, process pool). Only the downstream
+is faked with httpx.MockTransport so each test decides what it returns.
 """
 
 import asyncio

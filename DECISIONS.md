@@ -1,6 +1,6 @@
 # Architecture & Debugging Decisions
 
-I measured everything with the same 60 request burst the test uses, on an Apple M2 laptop with Python 3.13.
+Numbers below are from my laptop (Apple M2, Python 3.13), using the same 60 request burst as the test.
 
 | | Before | After |
 |---|---|---|
@@ -13,12 +13,12 @@ I measured everything with the same 60 request burst the test uses, on an Apple 
 ## 1. Root-Cause Diagnosis
 
 - **Event-loop / CPU behavior:** The fingerprint function does 120,000 SHA-256 rounds, about 43 ms of pure CPU, and it ran directly inside an `async def` handler. That blocks the event loop, so 60 requests meant roughly 2.6 s where the server could do nothing else, and `/health` sat in the queue for about 2.4 s. On top of that, the handler waited for the downstream call (250 ms or more) before replying, so a slow partner made every webhook slow.
-- **Concurrency & race conditions:** The idempotency key was required but never used, and the table had no unique constraint, so every retry became a new row and a new delivery. `mark_delivered` updated by `event_id`, which meant one copy succeeding marked both copies as delivered. That hid real failures: all 60 rows said "delivered" even though some requests had failed. A downstream 503 also crashed the handler into a 500, which makes the sender retry, which creates more duplicates. That is exactly the symptom in the brief. If both copies failed, the row stayed `pending` forever because nothing ever retried it.
+- **Concurrency & race conditions:** The idempotency key was required but never used, and the table had no unique constraint, so every retry became a new row and a new delivery. `mark_delivered` updated by `event_id`, which meant one copy succeeding marked both copies as delivered. That hid real failures: all 60 rows said "delivered" even though some requests had failed. A downstream 503 also crashed the handler into a 500, which makes the sender retry, which creates more duplicates. That's the duplicate problem from the brief. If both copies failed, the row stayed `pending` forever because nothing ever retried it.
 - **Resource & connection management:** Every DB call opened a fresh SQLite connection with default settings and no busy timeout, which risks `database is locked` under load. Every request also created a new HTTP client, so there was no connection reuse, no explicit timeout and no limit on how many calls hit the downstream at once. There was no shutdown handling and no logging.
 
 ## 2. Concurrency & Offloading Strategy
 
-I split the work into three parts and gave each one the tool that suits it.
+I split the work into three parts.
 
 1. **Acknowledging the webhook (event loop).** The handler validates the request, scrubs PII with the regexes (microseconds), inserts one row and returns 202. The row is committed before we reply, so anything we acknowledge is already safe on disk. Scrubbing here also means raw PII is never stored.
 2. **The CPU heavy fingerprint (`ProcessPoolExecutor`).** Separate processes give real parallelism and never compete with the event loop. I warm the pool up at startup so the cost of starting processes doesn't land on the first burst.
@@ -33,7 +33,7 @@ Retries cover 5xx, 429, timeouts and connection errors. I use exponential backof
 
 One thing I found while measuring: even a burst against an endpoint that does nothing at all gave `/health` times of 27 to 48 ms on my laptop. Most of the 50 ms budget is the cost of the test opening 60 connections at once. So I also trimmed database round trips on the request path (`INSERT ... RETURNING`, and putting the row itself on the queue), which brought the worst probe down from 45 ms to 36 ms. I also wrote a stricter test that checks `/health` every 10 ms until all events are delivered. It occasionally saw a single slow probe of around 150 ms. I saw the same kind of spike in setups with no CPU work running, so I think it's the laptop's scheduler, but I haven't proven that. That test checks p95 under 50 ms and max under 250 ms.
 
-A final check from a fresh clone caught the provided test failing 2 out of 5 times, with single probes at 51 ms and 130 ms. Two small changes fixed it: the CPU pool now runs at a lower OS priority (`os.nice(10)`), and the app calls `gc.freeze()` after startup so the garbage collector doesn't scan all the startup objects in the middle of a burst. After that, the provided test passed 20 out of 20 runs. It still only has about 15 ms of margin on a busy laptop, which is worth knowing.
+A final check from a fresh clone caught the provided test failing 2 out of 5 times, with single probes at 51 ms and 130 ms. Two small changes fixed it: the CPU pool now runs at a lower OS priority (`os.nice(10)`), and the app calls `gc.freeze()` after startup so the garbage collector doesn't scan all the startup objects in the middle of a burst. After that, the provided test passed 20 out of 20 runs. The margin is still only about 15 ms on a busy laptop, so on a slow or loaded machine it could still fail now and then.
 
 ## 3. Idempotency & SQLite Concurrency
 

@@ -12,7 +12,7 @@ DEFAULT_ITERATIONS = 120_000
 
 
 def scrub(raw_text: str) -> str:
-    """Redact common PII patterns. Cheap (microseconds), safe to run in the request path."""
+    """Redact PII. Fast enough to do inside the request."""
     cleaned = raw_text
     for pattern in PII_PATTERNS:
         cleaned = pattern.sub("[REDACTED]", cleaned)
@@ -20,12 +20,7 @@ def scrub(raw_text: str) -> str:
 
 
 def fingerprint(cleaned_text: str, blob_iterations: int = DEFAULT_ITERATIONS) -> str:
-    """
-    Deterministic cryptographic fingerprint of already-scrubbed text.
-    CPU-bound (~40-60ms per invocation) and holds the GIL (hashlib only releases it
-    for inputs > 2 KB), so it must run in a separate process, never on the event loop.
-    Top-level function so it can be pickled for ProcessPoolExecutor.
-    """
+    """Slow on purpose (~40-60ms of CPU). Runs in the process pool, not on the event loop."""
     digest = cleaned_text.encode("utf-8")
     for _ in range(blob_iterations):
         digest = hashlib.sha256(digest).digest()
@@ -33,13 +28,12 @@ def fingerprint(cleaned_text: str, blob_iterations: int = DEFAULT_ITERATIONS) ->
 
 
 def lower_priority(niceness: int) -> None:
-    """ProcessPoolExecutor initializer: run CPU-bound workers at lower OS priority so the
-    latency-sensitive event loop (and anything else on the box) wins when cores are busy."""
+    """Pool initializer: lower the priority of the hashing processes so the server wins."""
     if niceness > 0:
         os.nice(niceness)
 
 
 def scrub_and_fingerprint(raw_text: str, blob_iterations: int = DEFAULT_ITERATIONS) -> tuple[str, str]:
-    """Original combined API, kept for compatibility. Same output as before."""
+    """Old combined helper, kept so nothing that used it breaks."""
     cleaned = scrub(raw_text)
     return cleaned, fingerprint(cleaned, blob_iterations)

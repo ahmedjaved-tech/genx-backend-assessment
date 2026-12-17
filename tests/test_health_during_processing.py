@@ -1,11 +1,7 @@
 """
-The provided burst test only probes /health while the 60 POSTs are in flight, which
-now finishes in well under 100ms, so it sees ~1 probe. The heavy work (120k-round
-fingerprint x 30, plus deliveries and retries) happens *after* the acks. This test keeps
-probing /health, much more often, until every event has been delivered.
-
-Uses the real uvicorn subprocesses and the real mock downstream (same fixture as the
-provided test).
+The burst test only checks /health while the 60 POSTs are in flight, and that's over
+in under 100ms now. Most of the heavy work happens after the acks, so this test keeps
+checking /health until every event has been delivered.
 """
 
 import asyncio
@@ -57,10 +53,9 @@ async def test_health_stays_fast_while_background_work_runs(running_services):
     assert stats["unique_events"] == unique_count
     assert stats["total_accepted"] == unique_count
     assert len(latencies_ms) >= 20, f"only {len(latencies_ms)} probes ran; test did not exercise the processing window"
-    # ~100+ probes over the whole processing window. On a busy dev laptop we observed rare
-    # single-probe stalls (~150ms, ~1 in 5 runs) that also appeared in configurations without
-    # any CPU pool load, so we assert on p95 plus a loose ceiling for the max. Before the fix,
-    # /health stalled for ~2.4s, so either check still catches event-loop blocking.
+    # On my laptop a single probe would sometimes spike to ~150ms, even with no hashing
+    # running, so check p95 plus a loose max. The old code stalled for ~2.4s, so this
+    # still catches a blocked event loop.
     ordered = sorted(latencies_ms)
     p95 = ordered[int(len(ordered) * 0.95) - 1]
     assert p95 < 50.0, f"p95 /health {p95:.1f}ms over {len(ordered)} probes"

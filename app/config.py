@@ -3,13 +3,13 @@ from dataclasses import dataclass, field
 
 
 def _default_cpu_workers() -> int:
-    # Leave one core for the event loop / uvicorn; cap at 4 so a big box doesn't spawn dozens.
+    # leave a core for the server, and don't go above 4
     return max(1, min(4, (os.cpu_count() or 2) - 1))
 
 
 @dataclass
 class Settings:
-    """All tunables in one place. Every field can be overridden with an env var (see from_env)."""
+    """Settings, each one can be overridden with an env var (see from_env)."""
 
     db_path: str = "webhooks.db"
     downstream_url: str = "http://127.0.0.1:9001/events"

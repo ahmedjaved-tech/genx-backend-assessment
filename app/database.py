@@ -1,15 +1,8 @@
 """
-SQLite persistence.
+SQLite storage.
 
-Design:
-- ONE long-lived aiosqlite connection per process. aiosqlite runs every statement on a
-  single background thread, in order, so writes from many coroutines are serialized
-  without "database is locked" errors and without opening a connection per call.
-- Autocommit mode (isolation_level=None): every statement is its own transaction, so a
-  row is durable as soon as `await insert_event(...)` returns, before we send the 202.
-- WAL journal + synchronous=NORMAL: fast commits, readers don't block the writer.
-- UNIQUE(idempotency_key) + INSERT ... ON CONFLICT DO NOTHING: the database itself decides
-  which of two simultaneous duplicates "wins". No check-then-insert race is possible.
+One long-lived connection (aiosqlite runs everything on one thread, in order),
+autocommit, WAL mode, and a UNIQUE idempotency key so duplicates can't sneak in.
 """
 
 from dataclasses import dataclass

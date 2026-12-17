@@ -1,5 +1,7 @@
 # Webhook Ingestion Service: Backend Technical Assessment
 
+Ahmed Javed, Backend Developer assignment for GenX.
+
 ## Context
 Our webhook ingestion service is dropping requests and timing out health checks during traffic spikes, and downstream partners are reporting duplicate events whenever their webhook sender retries after a slow response.
 
@@ -21,12 +23,12 @@ The test suite starts both the FastAPI ingestion service and a mock flaky downst
 pytest -v -s
 ```
 
-*(Note: On the initial codebase, `pytest` is expected to fail. It passes on this branch.)*
+*(Note: On the initial codebase, `pytest` is expected to fail. It passes now.)*
 
 Test files:
 - `tests/test_burst_load.py`: the provided acceptance test (unchanged).
-- `tests/test_ingestion.py`: fast in-process tests with a scripted fake downstream: concurrent duplicates, retries on 503/timeouts/connection errors, no retry on 4xx, giving up after max attempts, bounded downstream concurrency, slow downstream doesn't slow the ack, PII redaction, recovery of pending events after a crash.
-- `tests/test_health_during_processing.py`: keeps probing `/health` until every event is delivered (the burst test only probes while the ~60 ms burst is in flight).
+- `tests/test_ingestion.py`: quick tests with a fake downstream. Covers duplicates, retries, 4xx, giving up, the concurrency limit, a slow downstream, PII and crash recovery.
+- `tests/test_health_during_processing.py`: keeps checking `/health` until everything is delivered, since the burst test only checks during the first ~60 ms.
 
 ## Running it manually
 Two terminals (venv active in both):
@@ -88,7 +90,7 @@ Shutdown: drain queue for up to SHUTDOWN_GRACE s; unfinished rows stay 'pending'
 | `app/processor.py` | `scrub()` (cheap) and `fingerprint()` (CPU-bound) |
 | `app/config.py` | Settings with env overrides |
 
-Delivery guarantee: **at-least-once** to the downstream, de-duplicated on our side by idempotency key. See `DECISIONS.md` for the reasoning and trade-offs.
+Delivery is at least once, and duplicates are filtered on our side by idempotency key. The reasoning is in `DECISIONS.md`.
 
 ## Acceptance Criteria
 1. **Event-Loop Responsiveness:** Every `GET /health` probe sent while burst traffic is in flight must respond in **< 50ms**.

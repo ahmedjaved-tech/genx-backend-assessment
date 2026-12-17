@@ -1,15 +1,8 @@
 """
-Delivery to the downstream consumer, with retries.
+Sends events to the downstream service and retries the ones that fail.
 
-- A single shared httpx.AsyncClient (created in the app lifespan) gives connection
-  pooling and explicit timeouts, instead of a new client per request.
-- Retry on transient failures only: 5xx/429 responses, timeouts and connection errors.
-  Other 4xx means the request itself is wrong; retrying would never help.
-- Exponential backoff with *full jitter*: sleep random(0, min(cap, base * 2^n)).
-  Jitter spreads retries out so failed events don't all hit the downstream again
-  at the same instant (thundering herd).
-- We send an Idempotency-Key header so a real downstream can dedupe. Delivery is
-  at-least-once: if a response is lost after the downstream accepted, we will retry.
+Retries 5xx, 429, timeouts and connection errors. Other 4xx won't get better on retry.
+Backoff is exponential with full jitter so failed events don't all retry at once.
 """
 
 import asyncio
