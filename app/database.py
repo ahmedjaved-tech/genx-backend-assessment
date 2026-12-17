@@ -6,7 +6,7 @@ Design:
   single background thread, in order, so writes from many coroutines are serialized
   without "database is locked" errors and without opening a connection per call.
 - Autocommit mode (isolation_level=None): every statement is its own transaction, so a
-  row is durable as soon as `await insert_event(...)` returns -- before we send the 202.
+  row is durable as soon as `await insert_event(...)` returns, before we send the 202.
 - WAL journal + synchronous=NORMAL: fast commits, readers don't block the writer.
 - UNIQUE(idempotency_key) + INSERT ... ON CONFLICT DO NOTHING: the database itself decides
   which of two simultaneous duplicates "wins". No check-then-insert race is possible.
@@ -104,7 +104,7 @@ class Database:
         return EventRow(*r) if r else None
 
     async def pending_events(self) -> list[EventRow]:
-        """Rows accepted but not yet delivered -- used to recover work after a restart."""
+        """Rows accepted but not yet delivered. Used to recover work after a restart."""
         async with self.conn.execute(
             f"SELECT {_COLUMNS} FROM events WHERE status = 'pending' ORDER BY id"
         ) as cur:

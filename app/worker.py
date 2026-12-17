@@ -79,7 +79,7 @@ class DeliveryService:
     async def process(self, row: EventRow) -> None:
         key = row.idempotency_key
         if row.status != "pending":
-            return  # already handled -- never deliver twice
+            return  # already handled, never deliver twice
 
         fp = row.fingerprint
         if fp is None:

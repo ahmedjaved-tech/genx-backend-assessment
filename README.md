@@ -1,4 +1,4 @@
-# Webhook Ingestion Service — Backend Technical Assessment
+# Webhook Ingestion Service: Backend Technical Assessment
 
 ## Context
 Our webhook ingestion service is dropping requests and timing out health checks during traffic spikes, and downstream partners are reporting duplicate events whenever their webhook sender retries after a slow response.
@@ -24,9 +24,9 @@ pytest -v -s
 *(Note: On the initial codebase, `pytest` is expected to fail. It passes on this branch.)*
 
 Test files:
-- `tests/test_burst_load.py` — the provided acceptance test (unchanged).
-- `tests/test_ingestion.py` — fast in-process tests with a scripted fake downstream: concurrent duplicates, retries on 503/timeouts/connection errors, no retry on 4xx, giving up after max attempts, bounded downstream concurrency, slow downstream doesn't slow the ack, PII redaction, recovery of pending events after a crash.
-- `tests/test_health_during_processing.py` — keeps probing `/health` until every event is delivered (the burst test only probes while the ~60 ms burst is in flight).
+- `tests/test_burst_load.py`: the provided acceptance test (unchanged).
+- `tests/test_ingestion.py`: fast in-process tests with a scripted fake downstream: concurrent duplicates, retries on 503/timeouts/connection errors, no retry on 4xx, giving up after max attempts, bounded downstream concurrency, slow downstream doesn't slow the ack, PII redaction, recovery of pending events after a crash.
+- `tests/test_health_during_processing.py`: keeps probing `/health` until every event is delivered (the burst test only probes while the ~60 ms burst is in flight).
 
 ## Running it manually
 Two terminals (venv active in both):
@@ -39,7 +39,7 @@ uvicorn mock_downstream:app --port 9001
 uvicorn app.main:app --port 8000
 ```
 
-Send a webhook (run it twice — the second is a duplicate):
+Send a webhook (run it twice, the second one is a duplicate):
 
 ```bash
 curl -i -X POST localhost:8000/webhooks/ingest -H 'Content-Type: application/json' -H 'X-Idempotency-Key: demo-1' -d '{"event_id":"evt_1","tenant_id":"t1","content":"jane@example.com SSN 123-45-6789"}'

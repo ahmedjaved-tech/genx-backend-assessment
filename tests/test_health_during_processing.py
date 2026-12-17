@@ -1,6 +1,6 @@
 """
 The provided burst test only probes /health while the 60 POSTs are in flight, which
-now finishes in well under 100ms -- so it sees ~1 probe. The heavy work (120k-round
+now finishes in well under 100ms, so it sees ~1 probe. The heavy work (120k-round
 fingerprint x 30, plus deliveries and retries) happens *after* the acks. This test keeps
 probing /health, much more often, until every event has been delivered.
 

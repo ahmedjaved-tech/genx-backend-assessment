@@ -1,53 +1,51 @@
 # Architecture & Debugging Decisions
 
-> **DRAFT** — prepared as notes; to be rewritten in my own words before submission.
+I measured everything with the same 60 request burst the test uses, on an Apple M2 laptop with Python 3.13.
 
-Measured on an Apple M2 (8 cores), Python 3.13, with the same 60-request burst as `tests/test_burst_load.py`.
-
-| | Original | After |
+| | Before | After |
 |---|---|---|
-| HTTP status codes | 49–53 × 200, 7–11 × **500** | 30 × 202 + 30 × 200 |
-| Ingest p95 | 3.6–4.8 s | ~45–55 ms (worst seen 97 ms) |
-| Max `/health` during burst | ~2.4 s | ~20–27 ms (worst seen 36 ms) |
-| Downstream accepted / unique | 49–53 / 30 (duplicates) | 30 / 30 |
-| DB rows | 60 | 30 |
+| Responses | 7 to 11 of them were HTTP 500 | all 200 or 202 |
+| Ingest p95 | 3.6 to 4.8 s | about 50 ms |
+| Slowest `/health` during the burst | about 2.4 s | 19 to 27 ms (worst seen 36 ms) |
+| Downstream deliveries for 30 events | 49 to 53 | 30 |
+| DB rows for 30 events | 60 | 30 |
 
 ## 1. Root-Cause Diagnosis
 
-- **Event-loop / CPU behavior:** `scrub_and_fingerprint` (120k SHA-256 rounds, ~43 ms) ran inside an `async def` handler, so it blocked the event loop. 60 requests ≈ 2.6 s of serial CPU; `/health` waited behind it (~2.4 s). A thread wouldn't fix it well: `hashlib` only releases the GIL for inputs > 2 KB and each round hashes 32 bytes, so threads fight the loop for the GIL. The handler also awaited the downstream call (≥ 250 ms) before answering, so ack latency included the partner's latency.
-- **Concurrency & race conditions:** `X-Idempotency-Key` was required but never used, and the table had no unique constraint → 60 rows for 30 events and duplicate downstream deliveries. `mark_delivered` updated by `event_id`, so one copy's success marked both rows delivered — this *hid* failures (all 60 rows showed "delivered" despite the 500s). A downstream 503 became an unhandled exception → HTTP 500 → the sender retries → more duplicates (the exact symptom in the brief). If both copies failed, the row stayed `pending` forever: nothing retried or recovered it.
-- **Resource & connection management:** a new SQLite connection per operation with default journal mode and no `busy_timeout` (risk of `database is locked` under concurrent writers); a new `httpx.AsyncClient` per request (no connection reuse, implicit 5 s timeout, no limit on concurrent downstream calls); deprecated `@app.on_event`, no shutdown handling, no logging.
+- **Event-loop / CPU behavior:** The fingerprint function does 120,000 SHA-256 rounds, about 43 ms of pure CPU, and it ran directly inside an `async def` handler. That blocks the event loop, so 60 requests meant roughly 2.6 s where the server could do nothing else, and `/health` sat in the queue for about 2.4 s. On top of that, the handler waited for the downstream call (250 ms or more) before replying, so a slow partner made every webhook slow.
+- **Concurrency & race conditions:** The idempotency key was required but never used, and the table had no unique constraint, so every retry became a new row and a new delivery. `mark_delivered` updated by `event_id`, which meant one copy succeeding marked both copies as delivered. That hid real failures: all 60 rows said "delivered" even though some requests had failed. A downstream 503 also crashed the handler into a 500, which makes the sender retry, which creates more duplicates. That is exactly the symptom in the brief. If both copies failed, the row stayed `pending` forever because nothing ever retried it.
+- **Resource & connection management:** Every DB call opened a fresh SQLite connection with default settings and no busy timeout, which risks `database is locked` under load. Every request also created a new HTTP client, so there was no connection reuse, no explicit timeout and no limit on how many calls hit the downstream at once. There was no shutdown handling and no logging.
 
 ## 2. Concurrency & Offloading Strategy
 
-Three stages, each on the primitive that fits it:
+I split the work into three parts and gave each one the tool that suits it.
 
-1. **Acknowledgement (event loop):** validate → regex PII scrub (microseconds) → one `INSERT … RETURNING` → 202. The row is committed *before* the ack, so acknowledged events are durable. Scrubbing here means raw PII is never written to disk.
-2. **CPU-bound fingerprint (`ProcessPoolExecutor`):** real parallelism and no GIL contention with the event loop. The pool is warmed at startup so process spawn cost doesn't land on the first burst. Size = cores − 1, capped at 4.
-3. **Delivery (asyncio workers):** a fixed number of worker tasks read an `asyncio.Queue`. The worker count *is* the bound on in-flight downstream requests (no separate semaphore needed). One shared `httpx.AsyncClient` with explicit timeouts and a connection limit.
+1. **Acknowledging the webhook (event loop).** The handler validates the request, scrubs PII with the regexes (microseconds), inserts one row and returns 202. The row is committed before we reply, so anything we acknowledge is already safe on disk. Scrubbing here also means raw PII is never stored.
+2. **The CPU heavy fingerprint (`ProcessPoolExecutor`).** Separate processes give real parallelism and never compete with the event loop. I warm the pool up at startup so the cost of starting processes doesn't land on the first burst.
+3. **Delivery (asyncio worker tasks).** A fixed set of 10 workers reads from an `asyncio.Queue`. Because there are exactly 10 workers, there are never more than 10 downstream calls in flight, so I didn't need a separate semaphore. They share one `httpx.AsyncClient` with explicit timeouts.
 
-Alternatives considered:
-- `asyncio.to_thread` for the hash — simpler, but GIL-bound for this workload; it would still slow `/health` and give no parallel speed-up.
-- FastAPI `BackgroundTasks` — runs after the response in the same process with no concurrency bound, no retry policy, and no recovery: if the process dies, the task is gone. Also a sync background function runs in a threadpool → same GIL problem.
-- Celery/RQ — ruled out by the constraints, and overkill here.
+Why not the alternatives:
+- **`asyncio.to_thread`:** simpler, but `hashlib` only releases the GIL for inputs over 2 KB and each round here hashes 32 bytes. The threads would fight the event loop for the GIL, so `/health` would still suffer and there'd be no real speed up.
+- **FastAPI `BackgroundTasks`:** it has no concurrency limit, no retries and no recovery. If the process dies, the task is simply gone. A sync background function also runs in a thread, so the GIL problem comes back.
+- **Celery or RQ:** not allowed by the constraints, and more than this problem needs.
 
-Retries: 5xx/429, timeouts and connection errors are retried with exponential backoff and **full jitter** (`random(0, min(cap, base·2ⁿ))`, base 0.2 s, cap 30 s, 10 attempts). Jitter avoids all failed events retrying in lock-step. Other 4xx are permanent → `failed` immediately.
+Retries cover 5xx, 429, timeouts and connection errors. I use exponential backoff with full jitter (a random wait between 0 and `min(30s, 0.2s × 2^n)`, up to 10 attempts), so failed events don't all retry at the same instant. Any other 4xx means the request itself is wrong, so it is marked `failed` straight away.
 
-Measurement note: even a burst against a no-op endpoint showed max `/health` of 27–48 ms on this laptop — most of the 50 ms budget is the harness's own 60 concurrent connections. So I also cut DB round trips on the hot path (`RETURNING`, queueing the row itself), which took the worst observed burst-time probe from 45 ms to 36 ms. My extra test that probes `/health` every 10 ms for the whole processing window saw rare single stalls (~150 ms, ~1 in 5 runs); similar stalls appeared in configurations with no CPU-pool load, so I believe it's OS scheduling noise, but I have not proven it. That test asserts p95 < 50 ms and max < 250 ms.
+One thing I found while measuring: even a burst against an endpoint that does nothing at all gave `/health` times of 27 to 48 ms on my laptop. Most of the 50 ms budget is the cost of the test opening 60 connections at once. So I also trimmed database round trips on the request path (`INSERT ... RETURNING`, and putting the row itself on the queue), which brought the worst probe down from 45 ms to 36 ms. I also wrote a stricter test that checks `/health` every 10 ms until all events are delivered. It occasionally saw a single slow probe of around 150 ms. I saw the same kind of spike in setups with no CPU work running, so I think it's the laptop's scheduler, but I haven't proven that. That test checks p95 under 50 ms and max under 250 ms.
 
 ## 3. Idempotency & SQLite Concurrency
 
-- `idempotency_key TEXT NOT NULL UNIQUE` and `INSERT … ON CONFLICT(idempotency_key) DO NOTHING RETURNING …`. SQLite serializes writers, so of two identical requests arriving at the same millisecond exactly one insert succeeds and gets a row back; the other gets nothing and is answered `200 duplicate` without doing any work. There is no check-then-insert window to race in.
-- Only the request whose insert succeeded enqueues the event, so it is processed once per process; startup recovery runs before the server accepts requests.
-- One long-lived `aiosqlite` connection: all statements run in order on its single thread, so no lock contention between our own writers. Autocommit (`isolation_level=None`) so every write is committed when the `await` returns.
-- `PRAGMA journal_mode=WAL` (readers don't block the writer, fast commits), `synchronous=NORMAL` (safe against app crashes; a power loss can lose the last few commits — acceptable trade-off here, use `FULL` if not), `busy_timeout=5000` (wait instead of failing if another process holds the lock).
-- Same key with a different payload: treated as a duplicate (original kept, warning logged). A stricter API could return `409`.
-- Scope: we dedupe on the idempotency key, as the brief specifies, not on `event_id`.
+- The table has `idempotency_key TEXT NOT NULL UNIQUE`, and the insert is `INSERT ... ON CONFLICT(idempotency_key) DO NOTHING RETURNING ...`. SQLite only lets one write happen at a time, so if two identical requests arrive in the same millisecond, exactly one insert succeeds and gets the row back. The other gets nothing, is answered with 200 "duplicate", and does no work. There's no "check, then insert" gap for a race to slip through.
+- Only the request whose insert succeeded puts the event on the queue, so each event is processed once. Recovery of old pending rows happens at startup, before the server takes any requests.
+- I use one long lived `aiosqlite` connection. All statements run in order on its single thread, so my own writes never fight each other for the lock. It runs in autocommit mode, so each write is committed by the time the `await` returns.
+- Settings: `journal_mode=WAL` so reads don't block writes and commits are quick, `synchronous=NORMAL` which is safe if the app crashes (a power cut could lose the last few commits, and `FULL` fixes that at some speed cost), and `busy_timeout=5000` so another process holding the lock causes a wait instead of an error.
+- If the same key comes in with a different payload, I keep the original and log a warning. A stricter API could return 409 instead.
+- I dedupe on the idempotency key, as the brief asks, not on `event_id`.
 
 ## 4. Failure Modes & Production Trade-offs
 
-- **Downstream unreachable for 60 s:** acks are unaffected (they never touch the downstream). Every row is safely `pending` in SQLite. Each event retries with capped exponential backoff; 10 attempts with a 30 s cap span roughly 1–2 minutes with jitter, so most events survive a 60 s outage. Events whose attempts run out become `failed` with `last_error` (visible via `GET /webhooks/{key}`) — they are not lost but need a re-drive. While all 10 workers are backing off, new events queue up in memory and in the DB (natural back-pressure on the downstream). With more time: a circuit breaker so we stop hammering a dead downstream, a periodic sweeper that re-queues `failed`/stale rows, and honouring `Retry-After`.
-- **Process crashes 50 ms after acknowledging:** the row was committed before the 202, so it survives. On restart, every `pending` row is re-queued and delivered. If the crash happened *after* the downstream accepted but *before* we marked the row delivered, it will be delivered again → **at-least-once**. We send `Idempotency-Key` downstream so a real partner can dedupe; true exactly-once needs the downstream's cooperation.
-- **`--workers 4`:** the DB-level dedupe still holds (UNIQUE constraint across processes; WAL + `busy_timeout` handle the cross-process locking, though SQLite still has a single writer). What breaks first is **startup recovery**: each worker process re-queues *all* `pending` rows at startup, so rows in flight in another process could be delivered twice, and each process would spawn its own CPU pool (4 × 4 processes on the box). The fix is to claim rows atomically (e.g. `UPDATE … SET status='processing', owner=?, lease_until=? WHERE status='pending' … RETURNING`) with a lease that expires so crashed workers' rows get picked up — i.e. turn the table into a proper work queue. Beyond one machine, SQLite itself becomes the limit and you'd move to Postgres (`SELECT … FOR UPDATE SKIP LOCKED`) or a real queue.
+- **Downstream unreachable for 60 seconds:** Webhooks are still acknowledged quickly, because the request path never touches the downstream. Every event waits safely as `pending` in SQLite and keeps retrying with growing waits. With 10 attempts and a 30 s cap, that covers roughly one to two minutes, so most events get through once the downstream is back. Any event that runs out of attempts is marked `failed` with the last error, so it isn't lost, but someone would need to resend it. While the workers are backing off, new events simply queue up, which also stops us from hammering a service that's down. With more time I'd add a circuit breaker, a periodic job that re-queues failed rows, and support for `Retry-After`.
+- **Process crashes 50 ms after acknowledging:** The row was committed before the 202 went out, so it survives. On restart, every `pending` row goes back on the queue and gets delivered. The one edge case is a crash after the downstream accepted the event but before we marked it delivered. Then it gets sent again, so delivery is at least once, not exactly once. We send an `Idempotency-Key` header so a real partner can dedupe on their side.
+- **Running with `--workers 4`:** Duplicate rows are still impossible because the unique constraint works across processes. What breaks first is startup recovery: every process would re-queue every pending row, so an event already in flight in one process could be sent again by another. You'd also get four separate CPU pools on the same machine. The fix is to have each process claim rows atomically, for example `UPDATE ... SET status='processing', owner=?, lease_until=? WHERE status='pending' ... RETURNING`, with a lease that expires so rows held by a crashed process get picked up again. Past a single machine, SQLite becomes the limit and I'd move to Postgres with `SELECT ... FOR UPDATE SKIP LOCKED`, or a real queue.
 
-**What I'd do with more time / in production:** lease-based row claiming (above), a dead-letter view + re-drive endpoint, a circuit breaker, metrics (queue depth, delivery latency, attempts, failure rate) and health that reports queue depth, a retention job for old delivered rows, request-size limits, and a load test on the target hardware rather than a laptop.
+**With more time, or before production:** row claiming with leases, a way to view and resend failed events, a circuit breaker, metrics (queue depth, delivery time, attempts, failure rate), cleanup of old delivered rows, request size limits, and load testing on the real hardware instead of a laptop.
